@@ -34,7 +34,8 @@ ctrl+shift+r    # 同 /retry
    omission —— 因为 compaction / branch summary 是直接序列化 projection、不走 `context`
    钩子的，不这么做摘要 prompt 里就会多一行 "continue"。
 3. **正常答完后再 `/retry force`**：请求里去掉尾部那一条 assistant（等价「重答」）。只在这一次
-   run 内生效（按 timestamp 记住），不会改会话记录；下一轮对话仍能看到两条回答。
+   run 内生效（按 timestamp 记住；若中途进入自动重试，会短暂从 projection 隐藏旧回答、结束后恢复），
+   会话里最终仍能看到两条回答。
 
 验证过的 payload 对比（`test/rpc-command-driver.py` 的 abort 场景）：
 
@@ -48,10 +49,10 @@ retried request == expected context: True
 
 ```bash
 # 永久安装（写进 ~/.pi/agent/settings.json）
-pi install git:github.com/meatRoll/pi-retry@v1.0.2
+pi install git:github.com/meatRoll/pi-retry@v1.0.3
 
 # 或者只在这次启动加载
-pi -e git:github.com/meatRoll/pi-retry@v1.0.2
+pi -e git:github.com/meatRoll/pi-retry@v1.0.3
 ```
 
 装好后 `/hotkeys` 的 Extensions 表里能看到 `ctrl+shift+r`。
@@ -69,6 +70,7 @@ WezTerm / iTerm2 可以；Terminal.app 发不出这个组合，那里用 `/retry
 | 上一轮正常答完 | 拒绝并提示（避免凭空多出第二份回答）；`/retry force` 才重答 |
 | 同一轮里有多次请求（tool 循环） | 被去掉的回答对整轮 run 都保持隐藏，不会中途「复活」成重复回答 |
 | 尾消息带 tool call | 不裁剪（否则会留下孤儿 tool result），直接续跑 |
+| 重试请求遇到可自动重试的 provider 错误 | 自动重试期间临时隐藏旧尾消息，避免失败 attempt 被 Pi 移除后以 assistant 结尾导致 `agent.continue()` 报错 |
 | 空会话 | 提示没有可重试的内容 |
 
 ## 文件
@@ -80,6 +82,7 @@ test/log-payload.ts          记录 provider 的最终 payload（真正发给模
 test/make-fixture.py         生成 transcript 末尾为 aborted / stop 的会话 fixture
 test/fixture-driver.py       确定性测试：payload 里该有的有、不该有的没有；已答完时不发请求
 test/rpc-command-driver.py   真实命令路径：prompt → abort → "/retry"
+test/auto-retry-driver.py    本地 mock：/retry 遇到 503 自动重试 / 重试后成功
 test/e2e.ts + e2e-driver.py  直接调用 retry()，覆盖 tool 循环
 ```
 
@@ -92,6 +95,9 @@ PI_RETRY_FIXTURE=stop python3 test/fixture-driver.py           # 已答完 + /re
 PI_RETRY_FIXTURE=stop PI_RETRY_ARGS=force python3 test/fixture-driver.py   # 显式重答
 PI_RETRY_BASELINE=1 python3 test/fixture-driver.py             # 对照组：手打 continue
 PI_RETRY_FIXTURE=stop PI_RETRY_BASELINE=1 python3 test/fixture-driver.py
+
+# 自动重试回归（本地 mock，不需要网络或 API key）
+python3 test/auto-retry-driver.py
 
 # 真实中断 → /retry（payload 必须与中断前一致）
 python3 test/rpc-command-driver.py

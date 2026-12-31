@@ -30,6 +30,16 @@ const TRIGGER_TEXT = "continue";
 
 /** Whether the current run is a retry run (armed by the command, cleared when it settles). */
 let armed = false;
+/** A trigger survived a run that ended without a boundary where it could be omitted. */
+let cleanupPending = false;
+
+/** The trailing assistant turn dropped from requests during this retry run. */
+type DroppedTurn = { entryId: string; message: AssistantMessage };
+let droppedTurn: DroppedTurn | undefined;
+/** Whether that turn is currently omitted from the durable session projection. */
+let droppedTurnOmitted = false;
+/** Omission that still has to be reverted at the next boundary (e.g. after an abort skipped it). */
+let restorePending: DroppedTurn | undefined;
 
 /**
  * Assistant turns removed from the transcript for the current retry run. Captured on the
@@ -107,6 +117,29 @@ function stopReasonOf(messages: AgentMessage[]): string | undefined {
 	return isAssistant(last) ? last.stopReason : undefined;
 }
 
+function findDroppedTurn(
+	entries: readonly { sourceEntry: { id: string }; messages: readonly AgentMessage[] }[],
+	messages: readonly AgentMessage[],
+): DroppedTurn | undefined {
+	const last = messages[messages.length - 1];
+	if (!isAssistant(last) || hasToolCalls(last)) return undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.messages[entry.messages.length - 1] === last) {
+			return { entryId: entry.sourceEntry.id, message: last };
+		}
+	}
+	return undefined;
+}
+
+function restoreDraft(turn: DroppedTurn): SessionBoundaryDraft {
+	return {
+		type: "context_edit",
+		targetId: turn.entryId,
+		replacement: { content: turn.message.content },
+	};
+}
+
 /**
  * Trigger entries that should be omitted from the projection once the retry run produced its
  * first turn. Compaction and branch summarization serialize the projection instead of running
@@ -147,7 +180,8 @@ export async function retry(pi: ExtensionAPI, ctx: RetryContext, args: string): 
 		return;
 	}
 
-	const messages = ctx.sessionManager.buildSessionProjection().messages;
+	const projection = ctx.sessionManager.buildSessionProjection();
+	const messages = projection.messages;
 	if (messages.length === 0) {
 		ctx.ui.notify("pi-retry: nothing to retry yet", "warning");
 		return;
@@ -166,6 +200,8 @@ export async function retry(pi: ExtensionAPI, ctx: RetryContext, args: string): 
 	}
 
 	armed = true;
+	droppedTurn = findDroppedTurn(projection.entries, messages);
+	droppedTurnOmitted = false;
 	ctx.ui.setStatus("pi-retry", "↻ retrying…");
 	try {
 		pi.sendMessage(
@@ -179,6 +215,8 @@ export async function retry(pi: ExtensionAPI, ctx: RetryContext, args: string): 
 	} catch (error) {
 		armed = false;
 		droppedKeys = undefined;
+		droppedTurn = undefined;
+		droppedTurnOmitted = false;
 		ctx.ui.setStatus("pi-retry", undefined);
 		throw error;
 	}
@@ -198,22 +236,76 @@ export default function piRetry(pi: ExtensionAPI) {
 	pi.on("context", strip);
 	pi.on("context_with_system", strip);
 
-	// The first completed turn is the earliest point where the trigger can be omitted durably.
-	pi.on("turn_end", (event, ctx) => {
-		if (!armed) return;
-		const drafts = triggerOmissions(ctx);
+	/**
+	 * Pi's automatic retry omits the failed attempt from the projection, then calls
+	 * `agent.continue()`, which rejects when the tail is still an assistant message. Omit the
+	 * previous retry target too while a failed retry turn may be auto-retried, and restore it
+	 * once the run moves past the error or settles so `/retry force` keeps the old answer in the
+	 * transcript (while `context` still keeps it out of requests for this run).
+	 */
+	const boundaryDrafts = (
+		event: { entries: SessionBoundaryDraft[] },
+		ctx: ExtensionContext,
+		outcome?: "completed" | "aborted" | "error",
+	) => {
+		const drafts: SessionBoundaryDraft[] = [];
+		if (armed || cleanupPending) {
+			drafts.push(...triggerOmissions(ctx));
+			cleanupPending = false;
+		}
+		if (armed) {
+			if (outcome === "error") {
+				if (droppedTurn && !droppedTurnOmitted) {
+					drafts.push({ type: "context_edit", targetId: droppedTurn.entryId, replacement: null });
+					droppedTurnOmitted = true;
+				}
+			} else if (droppedTurnOmitted && droppedTurn) {
+				drafts.push(restoreDraft(droppedTurn));
+				droppedTurnOmitted = false;
+			}
+		}
+		if (restorePending) {
+			drafts.push(restoreDraft(restorePending));
+			restorePending = undefined;
+		}
 		if (drafts.length === 0) return;
 		return { entries: [...event.entries, ...drafts] };
+	};
+
+	pi.on("turn_end", (event, ctx) => {
+		if (!armed && !cleanupPending && !restorePending) return;
+		return boundaryDrafts(event, ctx, event.outcome);
 	});
 
-	const reset = () => {
+	// Cancellation during retry backoff settles without another turn, and retries exhausted on
+	// an error settle here: restore anything still omitted and omit any leftover trigger.
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (!armed && !cleanupPending && !restorePending) return;
+		return boundaryDrafts(event, ctx);
+	});
+
+	const clearRun = () => {
 		armed = false;
 		droppedKeys = undefined;
+		droppedTurn = undefined;
+		droppedTurnOmitted = false;
 	};
-	pi.on("session_start", reset);
-	pi.on("session_shutdown", reset);
+	pi.on("session_start", () => {
+		clearRun();
+		cleanupPending = false;
+		restorePending = undefined;
+	});
+	pi.on("session_shutdown", () => {
+		clearRun();
+		cleanupPending = false;
+		restorePending = undefined;
+	});
 	pi.on("agent_settled", (_event, ctx) => {
-		reset();
+		// If settlement bypassed the boundary hooks (e.g. a hard abort), restore/clean up on
+		// the next boundary so projection-only state cannot leak into compaction.
+		if (droppedTurnOmitted && droppedTurn) restorePending = droppedTurn;
+		if (ctx.sessionManager.buildSessionProjection().messages.some(isTrigger)) cleanupPending = true;
+		clearRun();
 		ctx.ui.setStatus("pi-retry", undefined);
 	});
 
